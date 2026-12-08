@@ -49,12 +49,11 @@ Read the profile's porting log in the comment header of [`android.tsv`](android.
 
 - The profile asks for Mesa's Turnip (`vulkan_driver turnip`). Point the port at a Turnip build for your GPU once with `python -m porter config turnip <libvulkan_freedreno.so>`; without one the port says so in red and uses the phone's driver, which is far slower (see Frame rate).
 - GPU turbo is not needed.
-- 20:9 ultrawide: the game ships with its normal 16:9 picture. The patches for a 20:9 screen (2400x1080: the 3D world 1600x720, the UI laid out for the wider screen) are in the port but switched off by the profile's `DM_CUTS_OFF=ultrawide` row. On a 20:9 screen, delete that line from `env.txt` in the app's files folder to turn them on; put it back to switch them off again (no new port is needed either way). The patches set the output size for that one screen. With them on the game costs a little more GPU time: about 1 fps in the heaviest scene tested, and most areas still hold 30 fps.
+- 20:9 ultrawide: the game ships with its normal 16:9 picture. The patches for a 20:9 screen (2400x1080: the 3D world 1600x720, the UI laid out for the wider screen) are in the port but switched off by the profile's `DM_CUTS_OFF=ultrawide` row. On a 20:9 screen, delete that line from `env.txt` in the app's files folder to turn them on; put it back to switch them off again (no new port is needed either way). The patches set the output size for that one screen. With them on the game costs a little more GPU time: about 1 fps in the heaviest scene tested, and most areas still hold 30 fps. Besides the output size they set the menu backdrop camera (the blurred picture behind the menus and the Digivice fills the screen undistorted), the height of the black fade overlay (it covers the full screen height) and the width of the text rectangle (`[uw-bg]`, `[uw-fade]` and `[uw-w]` in `patches.py`; `DM_CUTS_OFF=uw-w` puts one of them back).
 - The profile splits the long 1920x1080 render pass (`DM_VK_PASS_SPLIT=128` with `DM_VK_PASS_SPLIT_DEPTH=1`): in the same area the slowest frames got shorter (95th percentile frame time about 56 ms without it, 38 ms with it, in short runs). A split of 512 helped much less; 256 and smaller values were not tried.
 
 ## Quirks and known issues
 
 - **work in progress**: it plays, but only a short session, including one crowded area, has been tested, in both modes; more of the game needs testing.
 - A brief stutter shows the first time an area is entered; after that the area runs smoothly.
-- With the ultrawide patches on, the blurred backdrop behind the menus is zoomed in and vertically distorted.
 - A blue line artifact showed in earlier builds; it was not reproduced on a recheck.
