@@ -10,7 +10,7 @@ from pathlib import Path
 from porter import config, datapack, dumps, fpslocker, install, mods, paths, profiles, product_cache, romfs_pack, toolchain
 from porter.adb import NO_ADB, Adb, AdbError
 from porter.paths import DM, NXNATIVE
-from porter.upstream import BuildError, PROG, android_profile, game, nacp, nsp, profile_guess, say, trinity, uepak
+from porter.upstream import BuildError, PROG, android_profile, game, nacp, nsp, profile_guess, say, settings_registry, trinity, uepak
 
 PY = sys.executable
 # The overlay's font (Port.ui_font)
@@ -57,10 +57,12 @@ class Options:
     version: str = ''                  # v<N> to pack (default: the newest in the folder)
     language: str = ''                 # a code, a name or system (default: English)
     app_name: str = ''                 # the launcher label (default: the game's name in its control data)
+    icon: Path = None                  # --icon: a picture as the app's icon instead of the game's (a collection's games all carry the collection's)
     install: bool = False              # install on the device after packing
     device: str = ''                   # adb serial
     replace_signer: bool = False       # uninstall an app of the same package signed with another key
     debug: bool = False                # a development build: debug information, debuggable, DM_CTL
+    program: int = 0                   # --program N: program N of a multi-program application, its own app (title ID + N; inputs)
     experimental: bool = False         # a game not ported to Android yet: a provisional profile from upstream's survey (or a copy of its iOS profile), status experimental
     package: str = ''                  # the app's package instead of the profile's (a test install beside another build of the game)
     fps60: bool = False                # 60 fps: the profile's own frame-rate cap, else the build's FPSLocker-Warehouse config (porter/fpslocker.py)
@@ -151,6 +153,15 @@ def sysdata_no_firmware(name, ids):   # the one [RED] line for a profile whose s
                        'and a game that needs a glyph they lack can fail at start: --shared-font <ttf> is the other way (every shared font but the button icons)')
     return text
 
+FONT_STANDARD = 0x0100000000000811   # the title every profile that crashed on Android's Roboto takes: the game looks up U+25A1 in it at start and uses the null a font without it gives
+
+def sysdata_needs_firmware(name, ids):   # the error for a profile whose game does not start without the console's standard shared font, when neither --firmware nor --shared-font gives one
+    return (f'{name} needs your console\'s firmware, so nothing was ported. At start the game reads the console\'s shared fonts '
+            f'({", ".join(f"{t:016x}" for t in ids if t in FONT_TITLES)}), which come from the firmware; Android\'s own font lacks the U+25A1 glyph it looks up, '
+            'so without them the game crashes at start. Set the folder of your firmware dump (its .nca files): in the app, Setup tab, Settings, Firmware folder, '
+            'then Save and check; on the command line, porter config firmware <folder> once, or --firmware <folder> for this port. '
+            'Or give --shared-font <ttf> with a font that has U+25A1')
+
 VERCODE_OFFSET_MAX = 65535   # Switch versions are 65536 apart (v65536, v131072): a rebuild of one, offset by this much at most, stays below the next one's port
 
 
@@ -203,7 +214,21 @@ def stack_headroom(tsv, gb):
     every thread's stack at a random free address in the stack region (nn::os::detail::StackGuardManager::MapAtRandomAddress) and aborts, without a message, when it finds none:
     Dungeon Village 2 (Kairosoft, Unity) makes 8 MB stacks and filled the default 256 MB with its 41st thread, 1.3 s in. The Android host reserves the block with MAP_NORESERVE, so it
     costs no memory. → (old stack, new stack), or None when the profile is left as it is (gb 0 or None too)"""
-    add = (gb or 0) << 30
+    return grow_stack(tsv, (gb or 0) << 30, 'for a game with many threads')
+
+
+UNITY_STACK = 2 << 30
+def unity_stack(tsv, markers):
+    """A provisional profile of a Unity game (markers: profile_guess.facts_of main_markers) gets the 2 GB stack region Horizon gives a 39-bit process. Its thread pool makes workers with 8 and
+    16 MB stacks in bursts, and in 256 MB the SDK finds no gap for one by chance: FINAL FANTASY VI aborted now and then while loading a save, and three
+    older profiles have the region for the same abort. The survey's guess (dm/games/profile_guess.py) keeps 256 MB, for the 5 GB block an iPhone can reserve.
+    → (old stack, new stack), or None when the profile is left as it is"""
+    if not markers & {'Unity', 'Unity IL2CPP'}: return None
+    m = re.search(r'^mem_stack\t(\S+)', tsv.read_text(encoding='utf-8'), re.M)
+    return grow_stack(tsv, max(0, UNITY_STACK - (int(m.group(1), 0) if m else 0x10000000)), 'as Horizon has, for Unity\'s bursts of threads with 8 and 16 MB stacks')
+
+
+def grow_stack(tsv, add, why):   # mem_stack and mem_reserve + add bytes, with a comment that says why
     lines = tsv.read_text(encoding='utf-8').splitlines()
     rows = {l.split('\t', 1)[0]: i for i, l in enumerate(lines) if '\t' in l and not l.startswith('#')}
     if not add or 'mem_reserve' not in rows: return None
@@ -211,7 +236,7 @@ def stack_headroom(tsv, gb):
     lines[rows['mem_reserve']] = f'mem_reserve\t{reserve + add:#x}'
     if 'mem_stack' in rows: lines[rows['mem_stack']] = f'mem_stack\t{stack + add:#x}'
     else: lines.insert(rows['mem_reserve'] + 1, f'mem_stack\t{stack + add:#x}')
-    lines.insert(rows['mem_reserve'], f'# porter: {add >> 30} GB more stack region than the default ({stack:#x}), and the block with it, for a game with many threads')
+    lines.insert(rows['mem_reserve'], f'# porter: {add / 2**30:g} GB more stack region than the default ({stack:#x}), and the block with it, {why}')
     tsv.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return stack, stack + add
 
@@ -311,6 +336,13 @@ class Port:
             o.pipelines = Path(o.pipelines).expanduser().resolve()
             head = o.pipelines.read_bytes()[:8] if o.pipelines.is_file() else b''
             if len(head) < 8 or head[:4] not in (b'PPE1', b'PPE2', b'PPE3', b'PPE4'): raise BuildError(f'--pipelines: not a pipeline record (vk_pipelines.bin, devtools/pipeline_seed.py): {o.pipelines}')
+        if o.icon:   # checked before the long stages
+            o.icon = Path(o.icon).expanduser().resolve()
+            try:
+                from PIL import Image
+                with Image.open(o.icon) as im: im.verify()
+            except ImportError: raise BuildError('--icon needs Pillow (pip install pillow)')
+            except (OSError, SyntaxError) as e: raise BuildError(f'--icon: not a picture: {o.icon} ({e})')
         if o.shared_font:
             o.shared_font = Path(o.shared_font).expanduser().resolve()
             if not o.shared_font.is_file() or o.shared_font.suffix.lower() != '.ttf': raise BuildError(f'--shared-font: not a .ttf font: {o.shared_font}')
@@ -362,6 +394,12 @@ class Port:
         o = self.o
         say(f'game folder: {o.folder}')
         self.app, self.fam = nsp.scan_nsps(o.folder, dumps.EXTS, o.keys, only=getattr(o, 'dump', None))
+        # --program N: program N of a multi-program application (Piczle Lines DX Bundle: its launcher, program 0, starts games 1 and 2 with oe::ExecuteProgram, and the host runs one
+        # program), ported as an app of its own: the profile, work folder and package are title ID + N's, and nx_extract takes that program's NCA
+        nsp.PROGRAM = getattr(o, 'program', 0) or 0
+        if nsp.PROGRAM:
+            if not 0 < nsp.PROGRAM < 16: raise BuildError(f'--program {nsp.PROGRAM}: a program index is 1 to 15')
+            self.app += nsp.PROGRAM; say(f'program {nsp.PROGRAM} of the application: title ID {self.app:016X}')
         tid = f'{self.app:016X}'
         self.work = o.folder / f'{tid}_build'
         g, ap = profiles.by_title(self.app)
@@ -374,6 +412,8 @@ class Port:
         self.package = o.package or ap.package
         if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+', self.package): raise BuildError(f'not a package name: {self.package}')
         say(f'game profile: {g.id} {g.get("name", "")} (Android: {ap.status}' + (f', tested on {ap.tested}' if ap.tested else '') + ')')
+        if FONT_STANDARD in ap.sysdata and not o.firmware and not o.shared_font:   # fails now, not after the extraction: the port would not start
+            raise BuildError(sysdata_needs_firmware(g.get('name', g.id), ap.sysdata))
         if ap.vulkan_driver == 'turnip' and not o.vulkan_driver and not self.driver_system:   # android.tsv vulkan_driver turnip: the driver the profile was tested with
             lib = toolchain.find_turnip(self.cfg)
             if lib: o.vulkan_driver = lib.resolve(); say(f"the profile asks for Mesa's Turnip driver (vulkan_driver turnip): {lib} is packed (--vulkan-driver system: the device's driver)")
@@ -431,6 +471,7 @@ class Port:
                 facts = nsp.survey(self.o.folder, self.app, fam, self.o.keys, NXNATIVE, PY, self.env)
                 facts['survey'] = f'<NSP folder>/{tid}_survey/survey.md'
                 nsp.write_profile(d, self.app, facts)
+                if grown := unity_stack(d / 'game.tsv', facts['F'].get('main_markers', set())): say(f'Unity: stack region mem_stack {grown[0]:#x} → {grown[1]:#x}')
             self.provisional = True
             say('[RED] provisional game profile: values guessed from the survey, the game may not start')
         elif not (d / 'game.tsv').is_file() or (g.dir / 'game.tsv').stat().st_mtime > (d / 'game.tsv').stat().st_mtime:   # the iOS profile as it is now
@@ -575,28 +616,42 @@ class Port:
         self.gl = gfx == 'gl'
         if self.gl: say(f"{self.app_name} renders with OpenGL ({src['graphics'][1]}): the Android host hands its GL calls to the device's OpenGL ES driver"); return
         if gfx != 'nvn': raise BuildError(f'{self.app_name} renders with {gfx} ({src["graphics"][1]}): the Android host replays NVN or OpenGL ES only so far')
+        import ue3
+        self.ue3_packages = {}
+        for v in self.versions:
+            try: self.ue3_packages[v] = list(ue3.packages(self.dirs[v] / 'RomFS'))
+            except ValueError as e: raise BuildError(f'{v}: invalid UE3 package: {e}') from e
+        self.ue3_why = 'UE3 packages need the game decoder' if any(self.ue3_packages.values()) else ''
         # Game Freak's GFPAKs and Trinity packs with Oodle entries: the game's own decoder, in the Mac host this repository builds when the port runs on a Mac (mac_oodle, no
         # device needed) and on the Android device otherwise (device_oodle); PKZ packs still need the Mac host, on any machine
         self.oodle_why = src['oodle_packs'][1] if src['oodle_packs'][0] and ('GFPAK' in src['oodle_packs'][1] or 'Trinity' in src['oodle_packs'][1]) else ''
         # The Mac host runs the game's own arm64 code natively and is built with the Xcode command-line tools, so it is taken only where both can run: an Intel Mac, or a Mac
         # without the tools (the app ships no toolchain and the Setup tab does not check for one), keeps the device route and its adb requirement, which works there today
-        self.oodle_mac = bool(self.oodle_why) and sys.platform == 'darwin' and nsp.apple_silicon() and bool(shutil.which('xcrun'))
+        mac_host = sys.platform == 'darwin' and nsp.apple_silicon() and bool(shutil.which('xcrun'))
+        self.oodle_mac = bool(self.oodle_why) and mac_host
         if self.oodle_why and sys.platform == 'darwin' and not self.oodle_mac:
             say('the Mac host cannot be built here (it needs a Mac with Apple silicon and the Xcode command-line tools): the shaders are decoded on the Android device, '
                 'so this port needs adb')
-        # Unreal paks (version 11) and IoStore containers: their shader code archives are decoded with the game's own Oodle on the device too (device_ue)
+        # Unreal paks (version 11) and IoStore containers: their shader code archives are decoded with the game's own Oodle too (device_ue)
         self.ue_why = src['ue_decode'][1] if src['ue_decode'][0] else ''
-        # Legacy Unreal paks with LZ5 blocks (DRAGON QUEST XI S): the files decoded by the game's own LZ5 on the device (device_ue_legacy), for a profile that opts in (ue_legacy_decode device)
+        # Legacy Unreal paks with LZ5 blocks (DRAGON QUEST XI S): the files decoded by the game's own LZ5 on the device (device_ue_legacy), for a profile that opts in (ue_legacy_decode device),
+        # and for a provisional profile, which nobody had the chance to opt in: Grand Theft Auto: Vice City – The Definitive Edition's version 11 paks (Oodle, shaders inline) were refused
         uld = self.g.get('ue_legacy_decode', '')
         if uld not in ('', 'device'): raise BuildError(f'{self.g.id}: ue_legacy_decode must be device or absent: {uld}')
-        self.uel_why = src['ue_legacy'][1] if src['ue_legacy'][0] and uld == 'device' else ''
+        self.uel_why = src['ue_legacy'][1] if src['ue_legacy'][0] and (uld == 'device' or getattr(self, 'provisional', False)) else ''
         uel_cached = self.uel_why and all(self.uel_stamp_ok(rom, dst) for _, rom, dst in self.uel_roots())
         # Already decoded UE archives need no device: rebuilding an APK's keyboard or host must also work after the player disconnects adb.
         ue_cached = self.ue_why and all((self.dirs[v] / 'ue_shaders/stamp').is_file() and
                                       (self.dirs[v] / 'ue_shaders/stamp').read_text() == nsp.ue_stamp(self.dirs[v]) for v in self.versions)
         self.glslc_why = src['glslc_capture'][1] if src['glslc_capture'][0] else ''
         capture_needed = self.glslc_why and self.glslc_todo()[1]
-        why = ('' if self.oodle_mac else self.oodle_why) or ('' if ue_cached else self.ue_why) or ('' if uel_cached else self.uel_why) or (self.glslc_why if capture_needed else '')
+        # No device connected, and only the Unreal archives need one: a Mac with Apple silicon answers device_ue's jobs in its Mac host (mac_oodle_job). With a device the device
+        # does it, which is quicker: the Mac host needs the modules rewritten once more in its own layout (Rune Factory: Guardians of Azuma, 80 MB of code: 6 minutes)
+        self.ue_mac = False
+        if self.ue_why and not ue_cached and mac_host:
+            try: Adb(self.tools['adb'], self.o.device or self.cfg.get('device'), log=say).pick()
+            except (AdbError, KeyError): self.ue_mac = True
+        why = ('' if self.oodle_mac else self.oodle_why) or ('' if ue_cached or self.ue_mac else self.ue_why) or ('' if uel_cached else self.uel_why) or (self.glslc_why if capture_needed else '')
         if why:
             if not self.tools.get('adb'):   # adb is optional for a port that does not install (toolchain.require): this one needs it
                 raise BuildError(f"{self.app_name}'s shaders need preparation ({why}): the port runs the game's own code on the Android "
@@ -840,15 +895,19 @@ class Port:
         import struct
         todo = [(v, rom, dst) for v, rom, dst in self.uel_roots() if not self.uel_stamp_ok(rom, dst)]
         if not todo: return
-        PROG.add(1); PROG.stage('UE legacy decode', step='the LZ5 files of the paks')
+        PROG.add(1); PROG.stage('UE legacy decode', step='the files only the game decodes (LZ5, Oodle)')
         tmp = self.work / 'tmp/uel'; kept_all = files_all = 0
         for v, rom, dst in todo:
             out = dst.with_name(dst.name + '.partial'); nsp.rmtree(out); out.mkdir(parents=True)
+            inline = uepak.inline_paks(str(rom))
             for pp in sorted(rom.rglob('*.pak')):
                 with open(pp, 'rb') as f: ver = uepak.pak_version(f)
-                if ver != 4: continue
-                pk = uepak.Pak(str(pp)); rel = pp.relative_to(rom).as_posix()
-                names = [n for n, e in pk.files.items() if e['method'] == 'LZ5']
+                if ver != 4 and str(pp) not in inline: continue
+                pk = uepak.Pak(str(pp), uepak.file_key(str(pp))); rel = pp.relative_to(rom).as_posix()   # file_key: encrypted files, open index (Security Breach)
+                # The files only the game decodes: LZ5 in DRAGON QUEST XI S's version 4 paks, Oodle in an inline version 11 pak (Five Nights at Freddy's: Security Breach, uepak
+                # _inline_candidate); for version 4 legacy_shader_entries is every file, for an inline version 11 pak the cooked packages and the global shader cache
+                ents = {n: e for n, e in pk.legacy_shader_entries() if e['method'] and e['method'] not in uepak.ZLIB}
+                names = sorted(ents)
                 if not names: pk.f.close(); continue
                 kept, df = 0, open(out / (rel.replace('/', '__') + '.dec'), 'wb')   # written as the files come back, the count last
                 df.write(b'DULD' + struct.pack('<QI', pp.stat().st_size, 0))
@@ -859,37 +918,38 @@ class Port:
                         with open(job, 'wb') as jf:
                             jf.write(b'DMOG' + struct.pack('<I', 0))
                             while i < len(names) and (not batch or size < self.UEL_JOB):
-                                e = pk.files[names[i]]; left = e['raw']
-                                if e['encrypted']: raise BuildError(f'{rel}: {names[i]} is encrypted in the pak')
+                                e = ents[names[i]]; left = e['raw']
+                                if e['encrypted'] and not pk.key: raise BuildError(f'{rel}: {names[i]} is encrypted in the pak')
                                 jf.write(struct.pack('<I', len(e['blocks'])))
                                 for s0, n in e['blocks']:
                                     k = min(left, e['block_size']); left -= k
-                                    jf.write(struct.pack('<II', n, k) + pk.read_at(e['off'] + s0, n, False)); size += n
+                                    jf.write(struct.pack('<II', n, k) + pk.read_at(e['off'] + s0, n, e['encrypted'])); size += n
                                 batch.append(names[i]); i += 1
                             jf.seek(4); jf.write(struct.pack('<I', len(batch)))
-                        PROG.set(step=f'{v}: {rel}: {i:,} of {len(names):,} LZ5 files on the device')
+                        PROG.set(step=f'{v}: {rel}: {i:,} of {len(names):,} files on the device')
                         self.device_oodle_job(job, jout)
                         with open(jout, 'rb') as r:
                             if r.read(4) != b'DMOR' or struct.unpack('<I', r.read(4))[0] != len(batch): raise BuildError("the game's LZ5 decoder on the device answered for other files than it was given")
                             for nm in batch:
                                 n = struct.unpack('<I', r.read(4))[0]
                                 if n == 0xffffffff: continue
-                                if n != pk.files[nm]['raw']: raise BuildError(f"the game's LZ5 decoder on the device failed on {rel}#{nm} (see {self.logs / 'android_oodle_job.log'})")
+                                if n != ents[nm]['raw']: raise BuildError(f"the game's LZ5 decoder on the device failed on {rel}#{nm} (see {self.logs / 'android_oodle_job.log'})")
                                 b = r.read(n)
                                 if len(b) != n: raise BuildError(f"the game's LZ5 decoder on the device returned a truncated result for {rel}#{nm}")
                                 e = nm.encode('utf-8'); df.write(struct.pack('<H', len(e)) + e + struct.pack('<I', n)); df.write(b); kept += 1
                         nsp.rmtree(jout)
                     df.seek(12); df.write(struct.pack('<I', kept))
-                say(f'{v}: {rel}: {len(names):,} LZ5 files decoded on the device, {kept:,} can hold shaders')
+                say(f'{v}: {rel}: {len(names):,} files decoded on the device, {kept:,} can hold shaders')
                 kept_all += kept; files_all += len(names)
             (out / 'stamp').write_text(self.uel_stamp(rom), encoding='utf-8')
             nsp.swap_in(out, dst)
         nsp.rmtree(tmp)
-        PROG.end(f'{files_all:,} LZ5 files decoded on the device, {kept_all:,} can hold shaders')
+        PROG.end(f'{files_all:,} files decoded on the device, {kept_all:,} can hold shaders')
 
     def device_oodle_job(self, job, out, bnsh=False):
         """One Oodle job file (hle_oodle.c: "DMOJ" records) decoded on the device into out ("DMOR"); the job file is removed. The host as an executable and the rewritten modules
         go to the device once a port (device_oodle_end removes them). bnsh: only the entries that hold a BNSH shader come back (DM_OODLE_JOB_BNSH)"""
+        if getattr(self, 'ue_mac', False) and not bnsh and Path(job).open('rb').read(4) == b'DMOJ': return self.mac_oodle_job(job, out)
         adb = getattr(self, 'oodle_adb', None)
         if not adb:
             adb = Adb(self.tools['adb'], self.o.device or self.cfg.get('device'), log=say); adb.pick()
@@ -909,7 +969,25 @@ class Port:
         adb.run('pull', f'{self.ODEV}/job.bin.out', str(out), timeout=1800)
         adb.shell(f'rm -f {self.ODEV}/job.bin {self.ODEV}/job.bin.out', check=False)
 
-    # ---- Unreal Engine shader code archives decoded with the game's own Oodle on the device (the Mac does it in decode_ue_shaders) ----
+    def mac_oodle_job(self, job, out):
+        """device_oodle_job's answer from the Mac host (uepak.OodleHost, one process a port, ended by device_oodle_end): the same "DMOR" file, so device_ue's rounds do not care
+        where the decoder ran. A stream the decoder refuses is written with no bytes, as the device does; a host that ended stops the port"""
+        import struct
+        if not getattr(self, 'oodle_host', None):
+            PROG.set(step="building the Mac host for the game's Oodle decoder")
+            e = self.mac_oodle(); self.oodle_host = uepak.OodleHost(e['DM_OODLE_HOST'], e['DM_OODLE_MODULES'], self.env)
+        with open(job, 'rb') as f, open(out, 'wb') as o:
+            n = struct.unpack('<4sI', f.read(8))[1]; o.write(b'DMOR' + struct.pack('<I', n))
+            for _ in range(n):
+                cl, rl = struct.unpack('<II', f.read(8)); comp = f.read(cl)
+                try: b = self.oodle_host(comp, rl)
+                except ValueError as e:
+                    if self.oodle_host.ended: raise BuildError(f"the game's Oodle decoder in the Mac host failed: {e}") from e
+                    b = b''
+                o.write(struct.pack('<I', len(b)) + b)
+        nsp.rmtree(job)
+
+    # ---- Unreal Engine shader code archives decoded with the game's own Oodle on the device or in the Mac host (the Mac does it in decode_ue_shaders) ----
     UE_ROUNDS = 4
     def device_ue(self):
         """Unreal Engine keeps its shaders in shader code archives that only the game's own Oodle decodes: in its paks (version 11; each shader Oodle-compressed, Octopath Traveler 0), or
@@ -918,7 +996,7 @@ class Port:
         not binary-safe on Windows, and a forward reset when both directions were busy). Here it runs in rounds instead: uepak.job runs with a decoder that answers from the
         streams decoded so far and notes the others (answering zeros, so a stream that depends on one noted is noted only in a later round, with its real bytes, and a read that
         fails on the zeros ends the round); the noted ones go to the device as one job (device_oodle_job), and the next round runs. A round that notes nothing has decoded everything;
-        its per-shader Oodle job (paks) goes to the device as well, and the decoded archives land in <version dir>/ue_shaders, where the split reads them, with the NSP script's stamp"""
+        its per-shader Oodle job (paks) goes to the device as well (a Mac with Apple silicon answers both in the Mac host: mac_oodle_job), and the decoded archives land in <version dir>/ue_shaders, where the split reads them, with the NSP script's stamp"""
         import hashlib
         import struct
         todo = {v: self.dirs[v] for v in self.versions if not ((self.dirs[v] / 'ue_shaders/stamp').exists() and (self.dirs[v] / 'ue_shaders/stamp').read_text() == nsp.ue_stamp(self.dirs[v]))}
@@ -942,7 +1020,7 @@ class Port:
                 with open(job, 'wb') as f:
                     f.write(b'DMOJ' + struct.pack('<I', len(want)))
                     for (_, raw), comp in want.items(): f.write(struct.pack('<II', len(comp), raw) + comp)
-                PROG.set(step=f"{v}: {len(want):,} Oodle streams with the game's decoder on the device (round {rnd + 1})")
+                PROG.set(step=f"{v}: {len(want):,} Oodle streams with the game's decoder (round {rnd + 1})")
                 self.device_oodle_job(job, out)
                 b = out.read_bytes(); nsp.rmtree(out)
                 if b[:4] != b'DMOR' or struct.unpack_from('<I', b, 4)[0] != len(want): raise BuildError("the game's Oodle decoder on the device answered for other streams than it was given")
@@ -951,12 +1029,12 @@ class Port:
                     ln = struct.unpack_from('<I', b, o)[0]; o += 4
                     if ln == k[1]: cache[k] = b[o:o + ln]; got += 1   # a stream decoded from zeros fails (0) and is asked for again with its real bytes
                     o += ln if ln != 0xffffffff else 0
-                say(f'{v}: round {rnd + 1}: {got:,} of {len(want):,} Oodle streams decoded on the device')
+                say(f'{v}: round {rnd + 1}: {got:,} of {len(want):,} Oodle streams decoded')
                 if not got: raise BuildError(f"{v}: the game's Oodle decoder on the device decoded none of {len(want):,} streams (see {self.logs / 'android_oodle_job.log'})")
             else: raise BuildError(f'{v}: the Unreal shader code archives still need Oodle streams after {self.UE_ROUNDS} rounds')
             if not listing: raise BuildError(f'the RomFS has Unreal paks, but none under {d / "RomFS"} holds a shader code archive: where the shaders are has to be found first')
             if n:   # Oodle-compressed shaders in the paks' archives (Octopath Traveler 0): uepak.job's own job file
-                PROG.set(step=f"{v}: {n:,} shaders with the game's decoder on the device")
+                PROG.set(step=f"{v}: {n:,} shaders with the game's decoder")
                 self.device_oodle_job(jd / 'oodle.job', jd / 'oodle.job.out')   # (finish reads job.json and the output only)
             out = d / 'ue_shaders.partial'; nsp.rmtree(out)
             uepak.finish(str(jd), str(out)); (out / 'stamp').write_text(nsp.ue_stamp(d))
@@ -964,8 +1042,9 @@ class Port:
             say(f'{v}: ' + '; '.join(f'{x["name"]} {x["shaders"]:,} shaders' + (f' ({x["compression"]})' if x.get('compression') else '') for x in listing))
             total += n + sum(x['shaders'] for x in listing if x['compression'] == 'IoStore, decoded')
         nsp.rmtree(tmp)
-        PROG.end(f'{total:,} shaders decoded on the device')
+        PROG.end(f'{total:,} shaders decoded')
     def device_oodle_end(self):
+        if getattr(self, 'oodle_host', None): self.oodle_host.close(); self.oodle_host = None
         adb = getattr(self, 'oodle_adb', None)
         if not adb: return
         self.oodle_adb = None
@@ -982,6 +1061,77 @@ class Port:
         nsp.rewrite(PY, NXNATIVE, self.game / 'ExeFS', mods, self.env, self.logs, self.g)   # no DM_TARGET: the Mac host loads the iOS layout
         say(f'the game\'s own Oodle decoder runs in the Mac host ({host}): no device is needed for this port')
         return {'DM_OODLE_HOST': str(host), 'DM_OODLE_MODULES': str(mods)}
+
+    def device_ue3(self):
+        """Decode indexed UE3 package regions in bounded jobs, publishing only complete output."""
+        import struct, zlib
+        def digest(path):
+            h = hashlib.sha256()
+            with open(path, 'rb') as f:
+                for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+            return h.hexdigest()
+        for v, packages in self.ue3_packages.items():
+            if not packages: continue
+            root = self.dirs[v] / 'RomFS'
+            dest = self.dirs[v] / 'ue3_shader_cache'
+            inputs = [(p.relative_to(root).as_posix(), digest(p), n) for p, (n, _, _) in packages]
+            key = nsp.fingerprint('ue3-wide-cache-v2', inputs,
+                                  ('files', [Path(__file__), DM / 'gfx/tools/ue3.py', DM / 'android/build.py'] + sorted((DM / 'host').glob('*.c')) + sorted(self.patched.glob('*.patched.bin'))))
+            stamp = dest / 'stamp.json'
+            if stamp.is_file():
+                saved = json.loads(stamp.read_text(encoding='utf-8'))
+                if saved.get('format') == 2 and saved['key'] == key and [r for r, _ in saved['files']] == [r for r, _, _ in inputs] and all((dest / r).is_file() and digest(dest / r) == h for r, h in saved['files']): continue
+            if not self.tools.get('adb'): raise BuildError(f'UE3 package decoding needs adb and an Android device: {NO_ADB}')
+            out = dest.with_name(dest.name + '.partial')
+            nsp.rmtree(out); out.mkdir(parents=True)
+            tmp = self.work / 'tmp/ue3'; nsp.rmtree(tmp); tmp.mkdir(parents=True)
+            pending, total = [], 0
+            def flush():
+                nonlocal pending, total
+                if not pending: return
+                job, result = tmp / 'job.bin', tmp / 'job.out'
+                with job.open('wb') as f:
+                    f.write(b'DMOJ' + struct.pack('<I', len(pending)))
+                    for target, data, raw in pending: f.write(struct.pack('<II', len(data), raw) + data)
+                self.device_oodle_job(job, result)
+                with result.open('rb') as f:
+                    if f.read(8) != b'DMOR' + struct.pack('<I', len(pending)): raise BuildError('UE3 decoder returned the wrong record count')
+                    for target, _, raw in pending:
+                        word = f.read(4)
+                        if len(word) != 4 or struct.unpack('<I', word)[0] != raw: raise BuildError(f'UE3 decoder failed for {target}')
+                        data = f.read(raw)
+                        if len(data) != raw: raise BuildError(f'UE3 decoder returned a short block for {target}')
+                        with target.open('ab') as dst: dst.write(data)
+                    if f.read(1): raise BuildError('UE3 decoder returned trailing bytes')
+                result.unlink(); pending, total = [], 0
+            for path, (size, prefix, blocks) in packages:
+                target = out / path.relative_to(root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with path.open('rb') as src:
+                    with target.open('wb') as dst: dst.write(src.read(prefix))
+                    for off, stored, raw in blocks:
+                        src.seek(off); data = src.read(stored)
+                        if len(data) != stored: raise BuildError(f'{path}: short UE3 block')
+                        if stored == raw:
+                            flush()
+                            with target.open('ab') as dst: dst.write(data)
+                        elif len(data) >= 2 and data[0] & 15 == 8 and data[0] >> 4 <= 7 and int.from_bytes(data[:2], 'big') % 31 == 0:
+                            flush()
+                            decoded = zlib.decompress(data)
+                            if len(decoded) != raw: raise BuildError(f'{path}: UE3 zlib block size mismatch')
+                            with target.open('ab') as dst: dst.write(decoded)
+                        else:
+                            if data[0] not in (0x8c, 0xcc): raise BuildError(f'{path}: unsupported UE3 compression header {data[:2].hex()}')
+                            if raw > 16 << 20 or stored > 16 << 20: raise BuildError(f'{path}: UE3 block exceeds the 16 MiB job limit')
+                            if total + raw > 16 << 20: flush()
+                            pending.append((target, data, raw)); total += raw
+            flush()
+            for r, _, size in inputs:
+                if (out / r).stat().st_size != size: raise BuildError(f'{r}: UE3 cache size mismatch')
+            files = [(r, digest(out / r)) for r, _, _ in inputs]
+            (out / 'stamp.json').write_text(json.dumps({'format': 2, 'key': key, 'files': files}), encoding='utf-8')
+            nsp.swap_in(out, dest); nsp.rmtree(tmp)
+            say(f'{v}: decoded {len(files):,} UE3 packages')
 
     # ---- 60 fps (--fps60): the profile's own cap (fps_target: frame-step stubs or hle_fpslock.c's rows), else the community's FPSLocker config of the build ----
     def fps_unlock(self):
@@ -1045,9 +1195,14 @@ class Port:
         sv = self.versions
         pkg = self.work / 'shader' / 'pkg'
         try:
+            if getattr(self, 'ue3_why', ''): self.device_ue3()
             if getattr(self, 'glslc_why', ''): self.device_glslc()
             if getattr(self, 'uel_why', ''): self.device_ue_legacy()   # legacy Unreal paks with LZ5 blocks (ue_legacy_decode device), decoded on the device into <version dir>/ue_legacy
             if getattr(self, "ue_why", ""): self.device_ue()   # Unreal's shader code archives, decoded on the device into <version dir>/ue_shaders before the split reads them
+            if any(nsp.tt_archives(self.dirs[v]) for v in sv):   # TT Games' archives (.DATNX, .pkdswitch), decoded on this computer into <version dir>/tt_shaders (dm/tools/tt_dat)
+                PROG.add(1); PROG.stage('TT archive shaders', step='decoding the archives')
+                n = nsp.decode_tt_shaders(NXNATIVE, [self.dirs[v] for v in sv], self.work, self.env, self.logs, bool(self.provisional))
+                PROG.end(f'{n} version(s) decoded' if n else 'reused (archives unchanged)')
             nsp.split_shaders(PY, NXNATIVE, [self.dirs[v] / 'RomFS' for v in sv], [self.dirs[v] / 'ExeFS/main' for v in sv], pkg, self.env, self.logs, self.g, bool(self.derived or self.provisional),
                                oodle=((self.mac_oodle if getattr(self, 'oodle_mac', False) else self.device_oodle) if getattr(self, 'oodle_why', '') else None),   # Oodle-compressed archives: the game's own decoder, in the Mac host on a Mac and on the device otherwise
                                aoc=self.aoc)   # DLC with shaders of its own (Xenoblade Chronicles 3's archives)
@@ -1059,6 +1214,7 @@ class Port:
         def input_key():
             return nsp.fingerprint(nsp.package_key(pkg), ('files', [DM / 'android/tools' / name for name in ('shader_vk.py', 'dmsv.py', 'shader_products.py', 'spv_module.py', 'spv_builder.py', 'spv_half.py', 'spv_precise.py', 'spv_texture_offsets.py')] + nsp.tool_files(NXNATIVE)),
                                    ('files', nsp.profile_files(self.g)), xkey, product_cache.inventory(Path(xlate).parent),
+                                   next((v.split('=', 1)[1] for v in reversed(self.ap.env) if v.startswith('DM_SHADER_CBUF_BOUNDS=')), '0'),
                                    ('files', sorted(cap.glob('*.bin'))))
         key = input_key()
         published_report = Path(str(self.dmsv) + '.report.json')
@@ -1140,10 +1296,19 @@ class Port:
                  '--version-code', str(code), '--version-name', self.display]
                 + (['--landscape'] if self.ap.landscape else []) + icon + self.theme() + self.ui_font() + external + ([] if self.o.debug else ['--release'])
                 + (['--game-mode-performance'] if getattr(self, 'gl', None) is False else [])   # only NVN implements the mode's pacing policy; GL keeps OEM interventions
+                + (['--wake-lock'] if self.local_play() else [])   # WAKE_LOCK only in a port with local play (the Wi-Fi lock, lan_android.c)
                 + [a for f in ([driver] + [self.so.parent / n for n in ADRENOTOOLS_LIBS] if driver else []) for a in ('--extra-so', str(f))],
                 self.logs / 'android_apk.log', env=self.env)
         self.result['apk'] = str(self.apk_path)
         PROG.end(f'{self.apk_path.name}, {self.apk_path.stat().st_size / 2**20:.1f} MB')
+
+    def local_play(self):
+        """Whether the port has local play over the LAN: DM_LAN as the profile's env rows set it (the last row wins), else settings.tsv's default"""
+        v = settings_registry.load()['DM_LAN'].default
+        for r in self.ap.env:
+            k, eq, x = r.partition('=')
+            if eq and k == 'DM_LAN': v = x
+        return v == '1'
 
     def external_activity(self):
         javac = shutil.which('javac')
@@ -1179,12 +1344,13 @@ class Port:
     def icon(self):
         """mkapk's icon arguments: the game's icon (nx_extract saves the control data's English one as icon.jpg) as a 256 px PNG, and an adaptive icon's layers
         (Android 8+ launchers draw a plain icon small on a white disc): the icon fills the 72 dp the launcher's mask shows, over a blurred copy that fills
-        the 108 dp layer. [] without Pillow or an icon"""
-        src = next((d / 'icon.jpg' for d in (self.game, self.base) if (d / 'icon.jpg').exists()), None)
+        the 108 dp layer. --icon's picture takes the place of the game's, cut to its middle square. [] without Pillow or an icon"""
+        src = self.o.icon or next((d / 'icon.jpg' for d in (self.game, self.base) if (d / 'icon.jpg').exists()), None)
         if not src: say('[RED] no game icon in the extraction: the app gets the system\'s default icon'); return []
         try: from PIL import Image, ImageFilter
         except ImportError: say('[RED] no Pillow (pip install pillow): the app gets the system\'s default icon'); return []
-        art = Image.open(src).convert('RGB'); plain, fg, bg = self.aw / 'icon.png', self.aw / 'icon_fg.png', self.aw / 'icon_bg.png'
+        art = Image.open(src).convert('RGB'); side = min(art.size); left, top = (art.width - side) // 2, (art.height - side) // 2
+        art = art.crop((left, top, left + side, top + side)); plain, fg, bg = self.aw / 'icon.png', self.aw / 'icon_fg.png', self.aw / 'icon_bg.png'
         art.resize((256, 256), Image.LANCZOS).save(plain)
         layer, shown = 432, 288   # 108 dp and 72 dp at 4 px per dp
         art.resize((layer, layer), Image.LANCZOS).filter(ImageFilter.GaussianBlur(24)).save(bg)

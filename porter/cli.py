@@ -17,10 +17,14 @@ def _parser():
     po.add_argument('-p', '--version', default='', help='version to pack, v<N> (default: the newest in the folder)')
     po.add_argument('-l', '--language', default='', help='game language, a code, a name or system (default: English)')
     po.add_argument('--app-name', default='', help='the app\'s name on the device (default: the game\'s name)')
+    po.add_argument('--icon', default=None, metavar='FILE', help='a picture (PNG, JPEG) as the app\'s icon instead of the game\'s own, e.g. for one game of a collection whose games '
+                    'all carry the collection\'s icon; one that is not square is cut to its middle, and the launcher shows it to the edge of its shape (default: the game\'s icon)')
     po.add_argument('--install', action='store_true', help='install on the connected device afterwards')
     po.add_argument('--device', default='', help='adb serial of the device to install on')
     po.add_argument('--replace-signer', action='store_true', help='uninstall an app of the same package signed with another key first (deletes its saves)')
     po.add_argument('--debug', action='store_true', help='a development build: debug information, debuggable, DM_CTL key presses')
+    po.add_argument('--program', type=int, default=0, metavar='N', help='port program N of a multi-program application (a bundle whose launcher, program 0, starts its games): '
+                    'its own app, title ID + N, which starts without the launcher')
     po.add_argument('--experimental', action='store_true', help='try a game not ported to Android yet (a profile guessed from a survey of its files; it may not start)')
     po.add_argument('--package', default='', help="the app's package instead of the profile's (a test install beside another build of the game)")
     po.add_argument('--native-keyboard', action='store_true', help='use the Android Unicode keyboard (requires JDK and Android SDK platform/build-tools)')
@@ -247,6 +251,7 @@ def cmd_config(a):
 def cmd_saves(a):
     import contextlib
     from porter import config, saves, toolchain
+    from porter.adb import AdbError
     from porter.upstream import BuildError
     try:
         with contextlib.redirect_stdout(sys.stderr if a.json else sys.stdout):   # with --json, stdout is the one JSON document (the GUI parses it whole)
@@ -257,7 +262,7 @@ def cmd_saves(a):
                 if a.saves_cmd == 'list': out = saves.listing(adb, pkg)
                 elif a.saves_cmd == 'export': out = {'package': pkg, 'folder': str(saves.export(adb, pkg, Path(a.dest), a.name))}
                 else: out = dict(saves.import_(adb, pkg, Path(a.src), a.name), package=pkg)
-    except BuildError as e:
+    except (BuildError, AdbError) as e:   # AdbError: the device went away on the way (a pulled cable, adb killed)
         if a.json: _print_json({'error': str(e)})
         else: print(e, file=sys.stderr)
         return 1
@@ -273,6 +278,7 @@ def cmd_saves(a):
 def cmd_driver(a):   # porter driver and porter host: the installed APK rebuilt without the game files
     import contextlib
     from porter import config, driver, host, paths, saves, toolchain
+    from porter.adb import AdbError
     from porter.upstream import BuildError
     try:
         with contextlib.redirect_stdout(sys.stderr if a.json else sys.stdout):   # with --json, stdout is the one JSON document
@@ -283,7 +289,7 @@ def cmd_driver(a):   # porter driver and porter host: the installed APK rebuilt 
                       host.update(adb, saves.pick_app(adb, a.package), a.jobs)
             finally:
                 if lock: lock.close()
-    except BuildError as e:
+    except (BuildError, AdbError) as e:   # AdbError: the device went away on the way (a pulled cable, adb killed)
         if a.json: _print_json({'error': str(e)})
         else: print(e, file=sys.stderr)
         return 1
